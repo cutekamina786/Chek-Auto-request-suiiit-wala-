@@ -4,16 +4,17 @@ import asyncio
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-import re, time, html, datetime, logging, threading, urllib.request
-from os import environ as env
+import io, re, time, html, datetime, logging, threading, urllib.request
+from os import environ as env, path
 from flask import Flask
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters, idle, raw
 from pyrogram.enums import ParseMode, ChatMemberStatus, ChatType
 from pyrogram.errors import (
-    InputUserDeactivated, FloodWait, UserIsBlocked, PeerIdInvalid, UserAlreadyParticipant
+    InputUserDeactivated, FloodWait, UserIsBlocked, PeerIdInvalid, UserAlreadyParticipant, BadRequest
 )
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from motor.motor_asyncio import AsyncIOMotorClient
+from user_db import UserDB
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("AutoAcceptBot")
@@ -56,6 +57,8 @@ WELCOME_TEXT = env.get(
 Dbclient = AsyncIOMotorClient(DB_URL, serverSelectionTimeoutMS=10000)
 Cluster = Dbclient['Cluster0']
 Data = Cluster['users']
+USERS_JSON = env.get('USERS_JSON') or path.join(path.dirname(path.abspath(__file__)), 'users.json')
+DB = UserDB(Data, USERS_JSON)
 
 Bot = Client(
     name='AutoAcceptBot', api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
@@ -133,11 +136,73 @@ def mention(user):
     return f'<a href="tg://user?id={user.id}">{name}</a>'
 
 
-async def add_user(user_id):
-    try:
-        await Data.update_one({'id': user_id}, {'$setOnInsert': {'id': user_id}}, upsert=True)
-    except Exception as e:
-        log.error(f"DB add_user error: {e}")
+def full_name(user):
+    name = " ".join(filter(None, [user.first_name, user.last_name]))
+    return " ".join(name.split())   # newline/extra space hata do
+
+
+def active_username(user):
+    if user.username:
+        return user.username
+    for item in getattr(user, "usernames", None) or []:   # collectible usernames
+        if item.active:
+            return item.username
+    return ""
+
+
+async def add_user(user, started=False):
+    await DB.save(user.id, full_name(user), active_username(user), started)
+
+
+async def fetch_users(c, ids):
+    """Telegram se latest name/username. Jo na mile wo skip."""
+    for _ in range(2):
+        try:
+            result = await c.invoke(raw.functions.users.GetUsers(
+                id=[raw.types.InputUser(user_id=i, access_hash=0) for i in ids]
+            ))
+            return [u for u in result if isinstance(u, raw.types.User)]
+        except FloodWait as e:
+            if e.value > 60:
+                break
+            await asyncio.sleep(e.value)
+        except BadRequest:
+            if len(ids) == 1:
+                break
+            half = len(ids) // 2   # ek galat id se poora batch fail na ho
+            return await fetch_users(c, ids[:half]) + await fetch_users(c, ids[half:])
+        except Exception as e:
+            log.warning(f"user fetch failed: {e}")
+            break
+    return []
+
+
+async def refresh_names(c):
+    ids = list(DB.users)
+    for i in range(0, len(ids), 200):
+        for u in await fetch_users(c, ids[i:i + 200]):
+            rec = DB.users.get(u.id)
+            if rec is None:
+                continue
+            name = "Deleted Account" if u.deleted else full_name(u)
+            username = active_username(u)
+            if rec.get("name") != name or rec.get("username", "") != username:
+                rec.update(name=name, username=username, pending=True)
+    await DB.push_pending()
+    await DB.flush()
+
+
+def users_report():
+    lines = [f"Total Users: {len(DB.users)}", ""]
+    for n, (uid, rec) in enumerate(list(DB.users.items()), 1):
+        username = f"@{rec['username']}" if rec.get("username") else "N/A"
+        lines += [
+            f"{n}. Name: {rec.get('name') or 'N/A'}",
+            f"   Username: {username}",
+            f"   User ID: {uid}",
+            "",
+        ]
+    return "\n".join(lines)
 
 
 def main_buttons():
@@ -194,30 +259,50 @@ async def send_dm(c, user, chat, accepted):
 
 
 async def after_join(c, user, chat, accepted):
-    await asyncio.gather(add_user(user.id), send_dm(c, user, chat, accepted))
+    await asyncio.gather(add_user(user), send_dm(c, user, chat, accepted))
 
 
 # ───────────────────────── HANDLERS ─────────────────────────
 @Bot.on_message(filters.command("start") & filters.private)
 async def start_handler(c, m):
-    spawn(add_user(m.from_user.id))
+    spawn(add_user(m.from_user, started=True))
     return await m.reply_text(
         START_TEXT.format(user=mention(m.from_user)),
         parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=main_buttons()
     )
 
 
-@Bot.on_message(filters.command(["broadcast", "users"]) & filters.user(ADMINS))
-async def broadcast(c, m):
-    if m.command[0].lower() == "users":
-        return await m.reply(f"Total Users: {await Data.count_documents({})}")
+@Bot.on_message(filters.command("users") & filters.private & filters.user(ADMINS))
+async def users_handler(c, m):
+    sts = await m.reply_text("⏳ Users list bana raha hoon...")
+    try:
+        await DB.pull()          # MongoDB se live data
+        await refresh_names(c)
+        total = len(DB.users)
+        if not total:
+            return await sts.edit("Total Users: 0")
+        started = sum(1 for r in DB.users.values() if r.get("started"))
+        file = io.BytesIO(users_report().encode("utf-8"))
+        file.name = "users.txt"
+        await m.reply_document(
+            file, file_name="users.txt",
+            caption=f"📊 Total Users: {total}\n▶️ /start kiya (tracked): {started}"
+        )
+        await sts.delete()
+    except Exception as e:
+        log.exception("users command failed")
+        await sts.edit(f"❌ Error: {e}", parse_mode=ParseMode.DISABLED)
 
+
+@Bot.on_message(filters.command("broadcast") & filters.user(ADMINS))
+async def broadcast(c, m):
     b_msg = m.reply_to_message
     if not b_msg:
         return await m.reply_text("Kisi message ko reply karke /broadcast bhejo.")
 
     sts = await m.reply_text("Broadcasting your messages...")
-    ids = [int(u['id']) async for u in Data.find({}, {'id': 1})]
+    await DB.pull()
+    ids = list(DB.users)
     total = len(ids)
     stats = {'done': 0, 'success': 0, 'failed': 0}
     sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
@@ -234,7 +319,7 @@ async def broadcast(c, m):
                 except FloodWait as e:
                     await asyncio.sleep(e.value)
                 except (InputUserDeactivated, PeerIdInvalid):
-                    await Data.delete_many({'id': uid})
+                    await DB.delete(uid)
                     break
                 except UserIsBlocked:
                     break
@@ -309,11 +394,15 @@ async def main():
         await Data.create_index('id', unique=True)
     except Exception as e:
         log.warning(f"index skipped: {e}")
+    await DB.start()
+    spawn(DB.sync_loop())
     await Bot.start()
     BOT_USERNAME = (await Bot.get_me()).username or ""
     log.info(f"Bot started as @{BOT_USERNAME} | Flask on port {PORT}")
     await idle()
     await Bot.stop()
+    await DB.push_pending()
+    await DB.flush()
 
 
 if __name__ == "__main__":

@@ -33,5 +33,16 @@ This Is A Telegram For Automatically Accept Chat Join Request With Broadcast & a
 
 </details>
 
+<details>
+<summary><b>Admin Commands & Storage</b></summary>
+
+`/users` : (Admin, bot ki DM me) total users + `users.txt` (name, username, user ID)
+
+`/broadcast` : (Admin) kisi message ko reply karke bhejo
+
+Data MongoDB me save hota hai aur `users.json` me uski local copy rehti hai. `USERS_JSON` (Optional) se file ka path badal sakte ho. Render free plan par local file redeploy/restart pe mit sakti hai, startup pe MongoDB se dobara ban jaati hai.
+
+</details>
+
 
 # Made by: Smarty MS
