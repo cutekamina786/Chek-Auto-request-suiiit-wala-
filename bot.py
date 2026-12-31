@@ -4,7 +4,7 @@ import asyncio
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-import io, re, time, html, datetime, logging, threading, urllib.request
+import io, re, time, html, logging, threading, urllib.request
 from os import environ as env, path
 from flask import Flask
 from pyrogram import Client, filters, idle, raw
@@ -15,6 +15,7 @@ from pyrogram.errors import (
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from motor.motor_asyncio import AsyncIOMotorClient
 from user_db import UserDB
+from broadcast import Broadcaster
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("AutoAcceptBot")
@@ -37,7 +38,8 @@ PORT = int(env.get('PORT', 8080))
 
 UPDATES_URL = env.get('UPDATES_URL', 'https://t.me/TeamNawaab')
 SUPPORT_URL = env.get('SUPPORT_URL', 'https://t.me/NawaabContactBot')
-BROADCAST_CONCURRENCY = int(env.get('BROADCAST_CONCURRENCY', 20))
+BROADCAST_CONCURRENCY = int(env.get('BROADCAST_CONCURRENCY', 10))
+BROADCAST_RATE = int(env.get('BROADCAST_RATE', 20))   # messages per second
 
 START_TEXT = (
     "Hai {user} 👋\n\n"
@@ -59,6 +61,7 @@ Cluster = Dbclient['Cluster0']
 Data = Cluster['users']
 USERS_JSON = env.get('USERS_JSON') or path.join(path.dirname(path.abspath(__file__)), 'users.json')
 DB = UserDB(Data, USERS_JSON)
+BC = Broadcaster(DB, BROADCAST_RATE, BROADCAST_CONCURRENCY)
 
 Bot = Client(
     name='AutoAcceptBot', api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
@@ -244,10 +247,14 @@ async def send_dm(c, user, chat, accepted):
         text = template.format(user=mention(user), chat=html.escape(chat.title or "the chat"), details=details)
     except Exception:
         text = f"Welcome {mention(user)} 🎉\n\n{details}"
+    buttons = main_buttons()
+    if BOT_USERNAME:   # Start dabane ke baad hi user tak broadcast pahunchta hai
+        buttons.inline_keyboard.insert(0, [InlineKeyboardButton(
+            '✅ Start Bot', url=f'https://t.me/{BOT_USERNAME}?start=join')])
     for _ in range(2):
         try:
             await c.send_message(user.id, text, parse_mode=ParseMode.HTML,
-                                 disable_web_page_preview=True, reply_markup=main_buttons())
+                                 disable_web_page_preview=True, reply_markup=buttons)
             return
         except FloodWait as e:
             await asyncio.sleep(e.value)
@@ -294,66 +301,28 @@ async def users_handler(c, m):
         await sts.edit(f"❌ Error: {e}", parse_mode=ParseMode.DISABLED)
 
 
-@Bot.on_message(filters.command("broadcast") & filters.user(ADMINS))
-async def broadcast(c, m):
-    b_msg = m.reply_to_message
-    if not b_msg:
+@Bot.on_message(filters.command("broadcast") & filters.private & filters.user(ADMINS))
+async def broadcast_handler(c, m):
+    if not m.reply_to_message:
         return await m.reply_text("Kisi message ko reply karke /broadcast bhejo.")
+    if BC.running:
+        return await m.reply_text("⚠️ Ek broadcast pehle se chal raha hai.")
+    BC.running, BC.cancelled = True, False
+    spawn(BC.run(c, m))
 
-    sts = await m.reply_text("Broadcasting your messages...")
-    await DB.pull()
-    ids = list(DB.users)
-    total = len(ids)
-    stats = {'done': 0, 'success': 0, 'failed': 0}
-    sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
-    start_time = time.time()
 
-    async def send(uid):
-        ok = False
-        async with sem:
-            for _ in range(2):
-                try:
-                    await b_msg.copy(chat_id=uid)
-                    ok = True
-                    break
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                except (InputUserDeactivated, PeerIdInvalid):
-                    await DB.delete(uid)
-                    break
-                except UserIsBlocked:
-                    break
-                except Exception:
-                    break
-        stats['success' if ok else 'failed'] += 1
-        stats['done'] += 1
+@Bot.on_callback_query(filters.regex("^bc_cancel$") & filters.user(ADMINS))
+async def broadcast_cancel(c, q):
+    BC.cancelled = True
+    await q.answer("Broadcast cancel ho raha hai...")
 
-    for i in range(0, total, 200):
-        await asyncio.gather(*(send(u) for u in ids[i:i + 200]))
-        try:
-            await sts.edit(
-                f"Broadcast in progress:\n\nTotal Users {total}\nCompleted: {stats['done']} / {total}\n"
-                f"Success: {stats['success']}\nFailed: {stats['failed']}"
-            )
-        except Exception:
-            pass
 
-    time_taken = datetime.timedelta(seconds=int(time.time() - start_time))
+async def process_request(c, user, chat):
+    # Telegram: request pending hone tak hi naye user ko DM pakka ja sakta hai
     try:
-        await sts.delete()
-    except Exception:
-        pass
-    await m.reply_text(
-        f"Broadcast Completed:\nCompleted in {time_taken}.\n\nTotal Users {total}\n"
-        f"Completed: {stats['done']} / {total}\nSuccess: {stats['success']}\nFailed: {stats['failed']}",
-        quote=True
-    )
-
-
-@Bot.on_chat_join_request()
-async def req_accept(c, m):
-    user, chat = m.from_user, m.chat
-    first_time(chat.id, user.id)        # is join pe dobara welcome na bheje
+        await asyncio.wait_for(send_dm(c, user, chat, accepted=True), timeout=5)
+    except Exception as e:
+        log.warning(f"join DM skipped for {user.id}: {e!r}")
     try:
         await c.approve_chat_join_request(chat.id, user.id)
     except UserAlreadyParticipant:
@@ -361,7 +330,14 @@ async def req_accept(c, m):
     except Exception as e:
         log.error(f"approve failed ({chat.id}/{user.id}): {e}")
         return
-    spawn(after_join(c, user, chat, accepted=True))   # DM background me, approve pehle
+    await add_user(user)
+
+
+@Bot.on_chat_join_request()
+async def req_accept(c, m):
+    user, chat = m.from_user, m.chat
+    first_time(chat.id, user.id)        # is join pe dobara welcome na bheje
+    spawn(process_request(c, user, chat))
 
 
 @Bot.on_chat_member_updated()

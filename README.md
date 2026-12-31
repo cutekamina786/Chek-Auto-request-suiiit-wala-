@@ -38,7 +38,11 @@ This Is A Telegram For Automatically Accept Chat Join Request With Broadcast & a
 
 `/users` : (Admin, bot ki DM me) total users + `users.txt` (name, username, user ID)
 
-`/broadcast` : (Admin) kisi message ko reply karke bhejo
+`/broadcast` : (Admin, bot ki DM me) kisi message ya album ko reply karke bhejo. Live progress, Cancel button aur end me `failed.txt` (reason ke saath) milta hai. Bot restart ho jaye to chalta broadcast ruk jaata hai.
+
+`BROADCAST_RATE` (Optional, default `20` msg/sec) aur `BROADCAST_CONCURRENCY` (Optional, default `10`)
+
+**Note:** Telegram ke rule ke hisaab se jis user ne bot start nahi kiya ya block kiya hai, usko broadcast nahi ja sakta.
 
 Data MongoDB me save hota hai aur `users.json` me uski local copy rehti hai. `USERS_JSON` (Optional) se file ka path badal sakte ho. Render free plan par local file redeploy/restart pe mit sakti hai, startup pe MongoDB se dobara ban jaati hai.
 

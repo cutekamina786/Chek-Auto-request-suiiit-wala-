@@ -16,7 +16,7 @@ def _query(uid):
 
 def _update(uid, rec):
     fields = {'id': uid}
-    for key in ('name', 'username', 'started'):
+    for key in ('name', 'username', 'started', 'status'):
         if rec.get(key):
             fields[key] = rec[key]
     # username hata diya ho to DB se bhi saaf ho
@@ -79,7 +79,7 @@ class UserDB:
                 found.add(uid)
                 rec = self.users.setdefault(uid, {})
                 if not rec.get('pending'):
-                    for key in ('name', 'username'):
+                    for key in ('name', 'username', 'status'):
                         if key in doc:
                             rec[key] = doc[key]
                 if doc.get('started'):
@@ -94,6 +94,7 @@ class UserDB:
         pending = [(uid, rec) for uid, rec in self.users.items() if rec.get('pending')]
         for i in range(0, len(pending), 500):
             chunk = pending[i:i + 500]
+            before = [dict(rec) for _, rec in chunk]
             try:
                 await self.col.bulk_write(
                     [UpdateOne(_query(u), _update(u, r), upsert=True) for u, r in chunk],
@@ -102,8 +103,9 @@ class UserDB:
             except Exception as e:
                 log.error(f"DB sync error: {e}")
                 return
-            for _, rec in chunk:
-                rec.pop('pending', None)
+            for (_, rec), old in zip(chunk, before):
+                if rec == old:          # beech me badla ho to agli baar sync
+                    rec.pop('pending', None)
             self._dirty = True
 
     async def start(self):
@@ -133,6 +135,7 @@ class UserDB:
             rec['username'] = username or ''
         if started:
             rec['started'] = True
+            rec['status'] = 'ok'
         rec['pending'] = True
         self._dirty = True
         snapshot = dict(rec)
@@ -143,6 +146,13 @@ class UserDB:
             return
         if rec == snapshot:
             rec.pop('pending', None)
+
+    def set_status(self, uid, status):
+        """Last broadcast ka result (push_pending se MongoDB me jaata hai)."""
+        rec = self.users.get(uid)
+        if rec is not None and rec.get('status') != status:
+            rec.update(status=status, pending=True)
+            self._dirty = True
 
     async def delete(self, uid):
         self.users.pop(uid, None)
